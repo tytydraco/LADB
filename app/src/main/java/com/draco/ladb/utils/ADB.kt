@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.nsd.NsdManager
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
@@ -32,6 +33,10 @@ class ADB(private val context: Context) {
     }
 
     private val sharedPrefs = PreferenceManager.getDefaultSharedPreferences(context)
+    private val dnsDiscover = DnsDiscover.getInstance(
+        context,
+        context.getSystemService(Context.NSD_SERVICE) as NsdManager
+    )
 
     private val adbPath = "${context.applicationInfo.nativeLibraryDir}/libadb.so"
     private val scriptPath = "${context.getExternalFilesDir(null)}/script.sh"
@@ -138,6 +143,8 @@ class ADB(private val context: Context) {
                 }
             }
 
+            dnsDiscover.restartScan()
+
             val nowTime = System.currentTimeMillis()
             val maxTimeoutTime = nowTime + 10.seconds.inWholeMilliseconds
             val minDnsScanTime = (DnsDiscover.aliveTime ?: nowTime) + 3.seconds.inWholeMilliseconds
@@ -169,8 +176,14 @@ class ADB(private val context: Context) {
                     debug("Settings -> Developer options -> Wireless debugging")
                     debug("Waiting for wireless debugging...")
 
+                    var waitedSeconds = 0
                     while (!isWirelessDebuggingEnabled()) {
                         Thread.sleep(1_000)
+                        waitedSeconds++
+                        if (waitedSeconds % 5 == 0 && !DnsDiscover.pendingResolves.get()) {
+                            debug("Restarting mDNS discovery...")
+                            dnsDiscover.restartScan()
+                        }
                     }
                 }
             } else {
@@ -362,7 +375,7 @@ class ADB(private val context: Context) {
                     )
                     Thread.sleep(3_000)
                 } catch (_: SecurityException) {
-                    debug("Could not cycle wireless debugging, continuing...")
+                    // Android 17+ requires MANAGE_DEBUGGING to modify adb_wifi_enabled; silently continue.
                 }
             }
         }

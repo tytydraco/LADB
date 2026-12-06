@@ -12,6 +12,7 @@ import java.net.NetworkInterface
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG = "DNS"
 
@@ -22,34 +23,77 @@ class DnsDiscover private constructor(
     private var started = false
     private var bestExpirationTime: Long? = null
     private var bestServiceName: String? = null
+    private var activeListener: NsdManager.DiscoveryListener? = null
+    private val scanGeneration = AtomicInteger(0)
 
     private var pendingServices: MutableList<NsdServiceInfo> = Collections.synchronizedList(ArrayList())
 
     companion object {
+        @Volatile
         private var instance: DnsDiscover? = null
+        @Volatile
         var adbPort: Int? = null
         var pendingResolves = AtomicBoolean(false)
+        @Volatile
         var aliveTime: Long? = null
 
         fun getInstance(context: Context, nsdManager: NsdManager): DnsDiscover {
-            return instance ?: DnsDiscover(context, nsdManager).also { instance = it }
+            return instance ?: synchronized(this) {
+                instance ?: DnsDiscover(context, nsdManager).also { instance = it }
+            }
         }
     }
 
     /**
      * Start the scan for the best ADB port to connect to. Only needs to be started once.
      */
+    @Synchronized
     fun scanAdbPorts() {
         if (started) {
             Log.w(TAG, "Already started")
             return
         }
+        startDiscoveryLocked()
+    }
+
+    /**
+     * Stop any active mDNS discovery, clear cached port state, and start a fresh scan.
+     */
+    @Synchronized
+    fun restartScan() {
+        Log.d(TAG, "Restarting mDNS service discovery...")
+        stopDiscoveryLocked()
+        startDiscoveryLocked()
+    }
+
+    private fun stopDiscoveryLocked() {
+        activeListener?.let { listener ->
+            try {
+                nsdManager.stopServiceDiscovery(listener)
+            } catch (e: IllegalArgumentException) {
+                Log.w(TAG, "Failed to stop service discovery: ${e.message}")
+            }
+        }
+        activeListener = null
+        started = false
+    }
+
+    private fun startDiscoveryLocked() {
+        val generation = scanGeneration.incrementAndGet()
+        adbPort = null
+        bestExpirationTime = null
+        bestServiceName = null
+        pendingServices.clear()
+        pendingResolves.set(false)
         started = true
         aliveTime = System.currentTimeMillis()
+
+        val listener = createDiscoveryListener(generation)
+        activeListener = listener
         nsdManager.discoverServices(
             "_adb-tls-connect._tcp",
             NsdManager.PROTOCOL_DNS_SD,
-            discoveryListener
+            listener
         )
     }
 
@@ -189,21 +233,31 @@ class DnsDiscover private constructor(
     /**
      * When service gets discovered, attempt to resolve it.
      */
-    private fun resolveService(service: NsdServiceInfo) {
+    private fun resolveService(service: NsdServiceInfo, generation: Int) {
+        if (generation != scanGeneration.get()) return
+
         // Create new listener.
         val resolveListener = object : NsdManager.ResolveListener {
             override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 Log.e(TAG, "Resolve failed: $errorCode: $serviceInfo")
+                if (generation != scanGeneration.get()) return
 
                 when (errorCode) {
                     NsdManager.FAILURE_ALREADY_ACTIVE -> {
                         // Re-run the resolve until it resolves.
-                        resolveService(serviceInfo)
+                        resolveService(serviceInfo, generation)
+                    }
+                    else -> {
+                        pendingServices.removeAll { it.serviceName == serviceInfo.serviceName }
+                        if (pendingServices.isEmpty()) {
+                            pendingResolves.set(false)
+                        }
                     }
                 }
             }
 
             override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                if (generation != scanGeneration.get()) return
                 handleResolvedService(serviceInfo)
 
                 // Remove service after it's been resolved.
@@ -222,12 +276,13 @@ class DnsDiscover private constructor(
         nsdManager.resolveService(service, resolveListener)
     }
 
-    val discoveryListener = object : NsdManager.DiscoveryListener {
+    private fun createDiscoveryListener(generation: Int) = object : NsdManager.DiscoveryListener {
         override fun onDiscoveryStarted(regType: String) {
-            Log.d(TAG, "Service discovery started")
+            Log.d(TAG, "Service discovery started (gen=$generation)")
         }
 
         override fun onServiceFound(service: NsdServiceInfo) {
+            if (generation != scanGeneration.get()) return
             Log.d(TAG, "Service discovery: $service")
             Log.d(TAG, "Port: ${service.port}")
 
@@ -235,10 +290,11 @@ class DnsDiscover private constructor(
             pendingResolves.set(true)
             Log.d(TAG, "Service found, pending: ${pendingServices.size}")
 
-            resolveService(service)
+            resolveService(service, generation)
         }
 
         override fun onServiceLost(service: NsdServiceInfo) {
+            if (generation != scanGeneration.get()) return
             Log.e(TAG, "Service lost: $service")
             if (service.serviceName == bestServiceName) {
                 adbPort = null
@@ -248,17 +304,19 @@ class DnsDiscover private constructor(
         }
 
         override fun onDiscoveryStopped(serviceType: String) {
-            Log.i(TAG, "Discovery stopped: $serviceType")
+            Log.i(TAG, "Discovery stopped: $serviceType (gen=$generation)")
         }
 
         override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-            Log.e(TAG, "Discovery failed: Error code:$errorCode")
-            nsdManager.stopServiceDiscovery(this)
+            Log.e(TAG, "Discovery failed: Error code:$errorCode (gen=$generation)")
+            try {
+                nsdManager.stopServiceDiscovery(this)
+            } catch (_: IllegalArgumentException) {
+            }
         }
 
         override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-            Log.e(TAG, "Discovery failed: Error code:$errorCode")
-            nsdManager.stopServiceDiscovery(this)
+            Log.e(TAG, "Stop discovery failed: Error code:$errorCode (gen=$generation)")
         }
     }
 
