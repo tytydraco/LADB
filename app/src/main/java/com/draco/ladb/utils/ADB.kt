@@ -145,8 +145,15 @@ class ADB(private val context: Context) {
                     debug("Settings -> Developer options -> Wireless debugging")
                     debug("Waiting for wireless debugging...")
 
+                    var waitSeconds = 0
                     while (!isWirelessDebuggingEnabled()) {
+                        if (waitSeconds >= 30) {
+                            debug("Wireless debugging status could not be confirmed! Proceeding anyway...")
+                            break
+                        }
+
                         Thread.sleep(1_000)
+                        waitSeconds++
                     }
                 }
             } else {
