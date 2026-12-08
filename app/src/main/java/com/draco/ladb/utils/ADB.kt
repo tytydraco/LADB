@@ -4,6 +4,8 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.os.Build
 import android.provider.Settings
@@ -126,6 +128,17 @@ class ADB(private val context: Context) {
             context.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
 
         if (autoShell) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !isWifiConnected()) {
+                debug("Wi-Fi is not connected!")
+                debug("Waiting for Wi-Fi connection...")
+
+                while (!isWifiConnected()) {
+                    Thread.sleep(3_000)
+                }
+
+                debug("Wi-Fi connected!")
+            }
+
             /* Only do wireless debugging steps on compatible versions */
             if (secureSettingsGranted) {
                 disableMobileDataAlwaysOn()
@@ -293,6 +306,13 @@ class ADB(private val context: Context) {
         tryingToPair = false
 
         return true
+    }
+
+    private fun isWifiConnected(): Boolean {
+        val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = connectivityManager.activeNetwork ?: return false
+        val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return false
+        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
     }
 
     private fun isWirelessDebuggingEnabled() =
