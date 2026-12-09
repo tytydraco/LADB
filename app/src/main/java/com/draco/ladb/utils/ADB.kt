@@ -4,6 +4,9 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.nsd.NsdManager
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
@@ -32,6 +35,10 @@ class ADB(private val context: Context) {
     }
 
     private val sharedPrefs = PreferenceManager.getDefaultSharedPreferences(context)
+    private val dnsDiscover = DnsDiscover.getInstance(
+        context,
+        context.getSystemService(Context.NSD_SERVICE) as NsdManager
+    )
 
     private val adbPath = "${context.applicationInfo.nativeLibraryDir}/libadb.so"
     private val scriptPath = "${context.getExternalFilesDir(null)}/script.sh"
@@ -121,6 +128,17 @@ class ADB(private val context: Context) {
             context.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
 
         if (autoShell) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !isWifiConnected()) {
+                debug("Wi-Fi is not connected!")
+                debug("Waiting for Wi-Fi connection...")
+
+                while (!isWifiConnected()) {
+                    Thread.sleep(3_000)
+                }
+
+                debug("Wi-Fi connected!")
+            }
+
             /* Only do wireless debugging steps on compatible versions */
             if (secureSettingsGranted) {
                 disableMobileDataAlwaysOn()
@@ -138,28 +156,7 @@ class ADB(private val context: Context) {
                 }
             }
 
-            /* Check again... */
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                if (!isWirelessDebuggingEnabled()) {
-                    debug("Wireless debugging is not enabled!")
-                    debug("Settings -> Developer options -> Wireless debugging")
-                    debug("Waiting for wireless debugging...")
-
-                    while (!isWirelessDebuggingEnabled()) {
-                        Thread.sleep(1_000)
-                    }
-                }
-            } else {
-                if (!isUSBDebuggingEnabled()) {
-                    debug("USB debugging is not enabled!")
-                    debug("Settings -> Developer options -> USB debugging")
-                    debug("Waiting for USB debugging...")
-
-                    while (!isUSBDebuggingEnabled()) {
-                        Thread.sleep(1_000)
-                    }
-                }
-            }
+            dnsDiscover.restartScan()
 
             val nowTime = System.currentTimeMillis()
             val maxTimeoutTime = nowTime + 10.seconds.inWholeMilliseconds
@@ -183,6 +180,35 @@ class ADB(private val context: Context) {
                 debug("Awaiting DNS resolver...")
 
                 Thread.sleep(1_000)
+            }
+
+            /* Check again... */
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (!isWirelessDebuggingEnabled()) {
+                    debug("Wireless debugging is not enabled!")
+                    debug("Settings -> Developer options -> Wireless debugging")
+                    debug("Waiting for wireless debugging...")
+
+                    var waitedSeconds = 0
+                    while (!isWirelessDebuggingEnabled()) {
+                        Thread.sleep(1_000)
+                        waitedSeconds++
+                        if (waitedSeconds % 5 == 0 && !DnsDiscover.pendingResolves.get()) {
+                            debug("Restarting mDNS discovery...")
+                            dnsDiscover.restartScan()
+                        }
+                    }
+                }
+            } else {
+                if (!isUSBDebuggingEnabled()) {
+                    debug("USB debugging is not enabled!")
+                    debug("Settings -> Developer options -> USB debugging")
+                    debug("Waiting for USB debugging...")
+
+                    while (!isUSBDebuggingEnabled()) {
+                        Thread.sleep(1_000)
+                    }
+                }
             }
 
             val adbPort = DnsDiscover.adbPort
@@ -282,8 +308,15 @@ class ADB(private val context: Context) {
         return true
     }
 
+    private fun isWifiConnected(): Boolean {
+        val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = connectivityManager.activeNetwork ?: return false
+        val capabilities = connectivityManager.getNetworkCapabilities(network) ?: return false
+        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
     private fun isWirelessDebuggingEnabled() =
-        Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", 0) == 1
+        DnsDiscover.adbPort != null && !DnsDiscover.pendingResolves.get()
 
     private fun isUSBDebuggingEnabled() =
         Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
@@ -325,9 +358,27 @@ class ADB(private val context: Context) {
 
         if (secureSettingsGranted) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                debug("Cycling wireless debugging, please wait...")
-                // Only turn it off if it's already on.
-                if (isWirelessDebuggingEnabled()) {
+                try {
+                    debug("Cycling wireless debugging, please wait...")
+                    // Only turn it off if it's already on.
+                    if (isWirelessDebuggingEnabled()) {
+                        debug("Turning off wireless debugging...")
+                        Settings.Global.putInt(
+                            context.contentResolver,
+                            "adb_wifi_enabled",
+                            0
+                        )
+                        Thread.sleep(3_000)
+                    }
+
+                    debug("Turning on wireless debugging...")
+                    Settings.Global.putInt(
+                        context.contentResolver,
+                        "adb_wifi_enabled",
+                        1
+                    )
+                    Thread.sleep(3_000)
+
                     debug("Turning off wireless debugging...")
                     Settings.Global.putInt(
                         context.contentResolver,
@@ -335,31 +386,17 @@ class ADB(private val context: Context) {
                         0
                     )
                     Thread.sleep(3_000)
+
+                    debug("Turning on wireless debugging...")
+                    Settings.Global.putInt(
+                        context.contentResolver,
+                        "adb_wifi_enabled",
+                        1
+                    )
+                    Thread.sleep(3_000)
+                } catch (_: SecurityException) {
+                    // Android 17+ requires MANAGE_DEBUGGING to modify adb_wifi_enabled; silently continue.
                 }
-
-                debug("Turning on wireless debugging...")
-                Settings.Global.putInt(
-                    context.contentResolver,
-                    "adb_wifi_enabled",
-                    1
-                )
-                Thread.sleep(3_000)
-
-                debug("Turning off wireless debugging...")
-                Settings.Global.putInt(
-                    context.contentResolver,
-                    "adb_wifi_enabled",
-                    0
-                )
-                Thread.sleep(3_000)
-
-                debug("Turning on wireless debugging...")
-                Settings.Global.putInt(
-                    context.contentResolver,
-                    "adb_wifi_enabled",
-                    1
-                )
-                Thread.sleep(3_000)
             }
         }
     }
